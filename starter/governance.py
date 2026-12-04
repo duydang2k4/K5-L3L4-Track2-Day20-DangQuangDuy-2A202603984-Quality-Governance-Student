@@ -7,6 +7,16 @@ from lib.vn_codes import PROVINCE_CODES
 # Mẫu email cấp sẵn. Mẫu điện thoại và CCCD viết theo bảng trong docs/POLICY.md.
 _EMAIL = r"[A-Za-z0-9!#$%&'*+/=?^_\x60{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_\x60{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,63}"
 
+_PHONE = r"(?:0|\+84)[ .-]?[35789](?:[ .-]?[0-9]){8}"
+_NATIONAL_ID = r"[0-9]{12}"
+
+# Boundary checks use Unicode word characters for surrounding text.
+_PATTERNS = (
+    ("EMAIL", re.compile(r"(?<![\w.@])" + _EMAIL + r"(?![\w@-])")),
+    ("PHONE", re.compile(r"(?<![\w.+-])" + _PHONE + r"(?!\w|[ .-][0-9])")),
+    ("NATIONAL_ID", re.compile(r"(?<![\w.-])" + _NATIONAL_ID + r"(?!\w|[ .-][0-9])")),
+)
+
 # Câu lệnh cố định của PEP. Tham số duy nhất là vùng lấy từ Decision.
 _QUERY = ("SELECT order_id, region, order_status, amount_vnd, masked_email, delivery_note "
           "FROM serving.orders_agent WHERE region = ? ORDER BY order_id")
@@ -21,7 +31,16 @@ def detect_pii(value: str | None) -> PiiType | None:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch7 s67–s82 và s97.
     """
-    raise NotImplementedError("TODO CP5: detect_pii")
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if re.fullmatch(_EMAIL, value):
+        return "EMAIL"
+    if re.fullmatch(_PHONE, value):
+        return "PHONE"
+    if re.fullmatch(_NATIONAL_ID, value) and value[:3] in PROVINCE_CODES:
+        return "NATIONAL_ID"
+    return None
 
 
 def find_pii_spans(text: str) -> list[PiiSpan]:
@@ -32,7 +51,19 @@ def find_pii_spans(text: str) -> list[PiiSpan]:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch7 s67–s82 và s97.
     """
-    raise NotImplementedError("TODO CP5: find_pii_spans")
+    candidates = []
+    for pii_type, pattern in _PATTERNS:
+        for match in pattern.finditer(text):
+            if detect_pii(match.group()) == pii_type:
+                candidates.append(PiiSpan(match.start(), match.end(), pii_type))
+
+    # Prefer the earliest match and, for equal starts, the longest one.
+    candidates.sort(key=lambda span: (span.start, -span.end, span.type))
+    spans = []
+    for span in candidates:
+        if not spans or span.start >= spans[-1].end:
+            spans.append(span)
+    return spans
 
 
 def classify_columns(samples: dict[str, list[str | None]],
@@ -45,18 +76,34 @@ def classify_columns(samples: dict[str, list[str | None]],
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch7 s67–s82 và s97.
     """
-    raise NotImplementedError("TODO CP5: classify_columns")
+    labels = {}
+    for column, values in samples.items():
+        usable = [value for value in values
+                  if value is not None and (not isinstance(value, str) or value.strip())]
+        count = sum(detect_pii(value) is not None for value in usable)
+        labels[column] = ("restricted" if not usable or count / len(usable) >= threshold
+                          else "internal")
+    return labels
 
 
 def decide(principal: Principal | None, request: AccessRequest) -> Decision:
-    """Nhận principal từ registry hoặc None và một AccessRequest.
-    Trả Decision gồm allow, mã nguyên nhân và vùng tin cậy khi cho phép.
-    Thiếu principal, sai danh tính hoặc thiếu vùng bị từ chối. Xét đúng thứ tự lý do.
-    Ma trận 8 request fixture có 2 allow và 6 deny, trong đó agent NORTH yêu cầu SOUTH bị từ chối.
 
-    Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch7 s67–s82 và s97.
-    """
-    raise NotImplementedError("TODO CP5: decide")
+    if principal is None or principal.principal_id != request.principal_id:
+        return Decision(False, "UNKNOWN_PRINCIPAL", None)
+
+    if principal.role != "agent":
+        return Decision(False, "ROLE_DENIED", None)
+
+    if request.action != "read":
+        return Decision(False, "ACTION_DENIED", None)
+
+    if request.resource != "orders_agent":
+        return Decision(False, "RESOURCE_DENIED", None)
+
+    if not principal.region or request.region != principal.region:
+        return Decision(False, "REGION_DENIED", None)
+
+    return Decision(True, "ALLOW_REGION", principal.region)
 
 
 def read_orders(con: GatewayConnection, decision: Decision) -> list[dict]:
@@ -69,4 +116,8 @@ def read_orders(con: GatewayConnection, decision: Decision) -> list[dict]:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch7 s67–s82 và s97.
     """
-    raise NotImplementedError("TODO CP5: read_orders")
+    if not decision.allow or not decision.region:
+        return []
+    cursor = con.execute(_QUERY, [decision.region])
+    columns = [column[0] for column in cursor.description]
+    return [dict(zip(columns, row)) for row in cursor.fetchall()]
